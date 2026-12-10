@@ -116,6 +116,22 @@ struct rtk_gsw {
 	rtk_sds_mode_t sds1mode;
 	rtl837x_pnswap_cfg_t swap_cfg;
 
+	/* DSA tag protocol in use. RTL8_4 (the chip's own 0x8899 CPU tag, the
+	 * default) keeps per-port identity precise; the PPE conduit driver
+	 * aliases the tag in its parser so hardware offload is unaffected.
+	 * VSC73XX_8021Q carries identity in a VLAN tag instead and stays
+	 * switchable at runtime via .change_tag_protocol as the fallback.
+	 */
+	enum dsa_tag_protocol tag_proto;
+	/* Set only while .change_tag_protocol is unwinding the outgoing tagger.
+	 * Lets rtl837x_tag_8021q_vlan_del() drop standalone VIDs it would
+	 * otherwise deliberately keep alive for the link-local carve-out --
+	 * those VIDs are meaningless once tag_8021q is gone, and leaving them
+	 * behind means the switch keeps classifying by tag_8021q's VLANs while
+	 * the new tagger is in use.
+	 */
+	bool tag_proto_changing;
+
 	unsigned int cpu_port;
 	unsigned int legacy_cpu_port;
 	bool cpu_port_from_dsa;
@@ -127,6 +143,14 @@ struct rtk_gsw {
 	/* Hardware-indexed mask of ports with BR_ISOLATED enabled. */
 	u32 isolated_port_mask;
 	struct mutex isolation_lock;
+	/* RTL837x has one global mirror destination and separate RX/TX masks. */
+	int mirror_port;
+	u32 mirror_rx_mask;
+	u32 mirror_tx_mask;
+	unsigned int mirror_rx_refcnt[RTK_MAX_NUM_OF_PORT];
+	unsigned int mirror_tx_refcnt[RTK_MAX_NUM_OF_PORT];
+	bool mirror_direction_valid;
+	bool mirror_ingress;
 	struct net_device *ethernet_master;
 	struct sfp_bus *sfp_bus;
 

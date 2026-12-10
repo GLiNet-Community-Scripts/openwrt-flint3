@@ -18,6 +18,7 @@
 
 #include "./rtl837x_common.h"
 #include "./rtk-api/l2.h"
+#include "./rtk-api/mirror.h"
 #include "./rtk-api/dal/rtl8373/dal_rtl8373_stp.h"
 
 static int rtl837x_to_errno(int ret)
@@ -549,6 +550,15 @@ static int rtl837x_commit_pvid_for_mode(struct rtk_gsw *gsw, int port,
 	if (vlan_filtering) {
 		vid = gsw->bridge_pvid[port];
 		valid = gsw->bridge_pvid_valid[port];
+	} else if (!valid) {
+		/* Without tag_8021q there is no per-port PVID to carry: the
+		 * port classifies into the seeded base VLAN. Programming 0
+		 * here put every untagged frame into a VLAN with no members --
+		 * learned on ingress, then dropped before reaching the CPU --
+		 * which is why the LAN was dead under the native rtl8_4 tag.
+		 */
+		vid = 1;
+		valid = true;
 	}
 
 	ret = rtk_vlan_portPvid_set(port, valid ? vid : 0);
@@ -584,10 +594,24 @@ static int rtl837x_port_bridge_join(struct dsa_switch *ds, int port,
 	if (ret)
 		return ret;
 
-	ret = dsa_tag_8021q_bridge_join(ds, port, bridge, tx_fwd_offload,
-					 extack);
-	if (ret)
-		return ret;
+	/* The tag_8021q join moves the port from its standalone VID onto
+	 * a bridge VID and makes that VID the port's PVID; the CPU port is
+	 * a tagged member of it. That is what tag_8021q needs, and its
+	 * receiver strips the VID again. Under the native rtl8_4 tag the
+	 * CPU tag itself carries the source port, the port must stay in
+	 * the seeded VLAN 1 layout, and nothing strips a bridge VID: the
+	 * frames reached the CPU tagged with a VLAN the bridge is not a
+	 * member of and were all dropped -- a switch that learned every
+	 * client in hardware while the bridge never saw a single frame.
+	 * tag_rtl8_4 has no bridge TX forwarding offload either, so
+	 * *tx_fwd_offload stays false there.
+	 */
+	if (gsw->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q) {
+		ret = dsa_tag_8021q_bridge_join(ds, port, bridge,
+						tx_fwd_offload, extack);
+		if (ret)
+			return ret;
+	}
 
 	mutex_lock(&gsw->isolation_lock);
 	isolated_port_mask = gsw->isolated_port_mask & ~BIT(port);
@@ -603,7 +627,8 @@ static int rtl837x_port_bridge_join(struct dsa_switch *ds, int port,
 		 * explicitly undo it while preserving the isolation error.
 		 * dsa_tag_8021q_bridge_leave() has no return value.
 		 */
-		dsa_tag_8021q_bridge_leave(ds, port, bridge);
+		if (gsw->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q)
+			dsa_tag_8021q_bridge_leave(ds, port, bridge);
 		dev_err(gsw->dev,
 			"failed to apply isolation for port %d: %d; tag_8021q join rollback requested\n",
 			port, ret);
@@ -648,7 +673,9 @@ static void rtl837x_port_bridge_leave(struct dsa_switch *ds, int port,
 		dev_err(gsw->dev, "failed to reset hairpin state for port %d: %d\n",
 			port, ret);
 
-	dsa_tag_8021q_bridge_leave(ds, port, bridge);
+	/* Only undo what the join did; see rtl837x_port_bridge_join(). */
+	if (gsw->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q)
+		dsa_tag_8021q_bridge_leave(ds, port, bridge);
 }
 
 static int rtl837x_set_stp_state(struct rtk_gsw *gsw, int port, u8 state)
@@ -693,6 +720,261 @@ static int rtl837x_read_ethtool_stat(int port, rtk_stat_port_type_t counter,
 
 	*value = counter_value;
 	return 0;
+}
+
+static bool rtl837x_mirror_active(const struct rtk_gsw *gsw)
+{
+	int port;
+
+	for (port = 0; port < RTK_MAX_NUM_OF_PORT; port++)
+		if (gsw->mirror_rx_refcnt[port] ||
+		    gsw->mirror_tx_refcnt[port])
+			return true;
+
+	return false;
+}
+
+static void rtl837x_mirror_masks_from_refcnt(const struct rtk_gsw *gsw,
+						     u32 *rx_mask, u32 *tx_mask)
+{
+	int port;
+
+	*rx_mask = 0;
+	*tx_mask = 0;
+
+	for (port = 0; port < RTK_MAX_NUM_OF_PORT; port++) {
+		if (gsw->mirror_rx_refcnt[port])
+			*rx_mask |= BIT(port);
+		if (gsw->mirror_tx_refcnt[port])
+			*tx_mask |= BIT(port);
+	}
+}
+
+static int rtl837x_mirror_set_config(int mirror_port, u32 rx_mask,
+					     u32 tx_mask, bool ingress)
+{
+	rtk_port_mir_set_t mir = {
+		.mtp_port = mirror_port,
+		.rx_tx_sel = ingress ? RX_DIR : TX_DIR,
+	};
+
+	mir.rx_pmsk.bits[0] = rx_mask;
+	mir.tx_pmsk.bits[0] = tx_mask;
+
+	return rtl837x_to_errno(rtk_mirror_portBased_set(&mir));
+}
+
+static void rtl837x_mirror_disable_and_clear(struct rtk_gsw *gsw,
+					    int mirror_port, bool ingress,
+					    const char *context)
+{
+	int ret;
+
+	ret = rtl837x_to_errno(rtk_mirror_set_en(DISABLED));
+	if (ret)
+		dev_warn(gsw->dev,
+			 "failed to disable RTL837x mirror during %s: %d\n",
+			 context, ret);
+
+	/* Clear the source masks even if disabling the block failed. */
+	ret = rtl837x_mirror_set_config(mirror_port, 0, 0, ingress);
+	if (ret)
+		dev_warn(gsw->dev,
+			 "failed to clear RTL837x mirror masks during %s: %d\n",
+			 context, ret);
+}
+
+static void rtl837x_mirror_clear_shadow(struct rtk_gsw *gsw)
+{
+	gsw->mirror_port = -1;
+	gsw->mirror_rx_mask = 0;
+	gsw->mirror_tx_mask = 0;
+	memset(gsw->mirror_rx_refcnt, 0, sizeof(gsw->mirror_rx_refcnt));
+	memset(gsw->mirror_tx_refcnt, 0, sizeof(gsw->mirror_tx_refcnt));
+	gsw->mirror_direction_valid = false;
+	gsw->mirror_ingress = false;
+}
+
+static int rtl837x_port_mirror_add(struct dsa_switch *ds, int port,
+					   struct dsa_mall_mirror_tc_entry *mirror,
+					   bool ingress,
+					   struct netlink_ext_ack *extack)
+{
+	struct rtk_gsw *gsw = ds->priv;
+	u32 rx_mask, tx_mask;
+	bool active;
+	int rollback_ret;
+	int ret;
+
+	if (!rtl837x_valid_port(gsw, port) ||
+	    !rtl837x_valid_port(gsw, mirror->to_local_port))
+		return -EINVAL;
+
+	if (port == mirror->to_local_port) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "Mirror source and destination must differ");
+		return -EINVAL;
+	}
+
+	if (mirror->to_local_port == gsw->cpu_port) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "RTL837x cannot mirror traffic to the CPU port");
+		return -EOPNOTSUPP;
+	}
+
+	active = rtl837x_mirror_active(gsw);
+	rtl837x_mirror_masks_from_refcnt(gsw, &rx_mask, &tx_mask);
+
+	/* The RTL837x mirror block has one global monitor port. */
+	if (active && gsw->mirror_port != mirror->to_local_port) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "RTL837x supports one mirror destination port");
+		return -EBUSY;
+	}
+
+	/* rx_tx_sel is a single global hardware bit, so the chip cannot
+	 * represent ingress and egress mirror rules at the same time.
+	 */
+	if (active && gsw->mirror_direction_valid &&
+	    gsw->mirror_ingress != ingress) {
+		NL_SET_ERR_MSG_MOD(extack,
+				   "RTL837x supports one mirror direction at a time");
+		return -EOPNOTSUPP;
+	}
+
+	if (ingress)
+		rx_mask |= BIT(port);
+	else
+		tx_mask |= BIT(port);
+
+	ret = rtl837x_mirror_set_config(mirror->to_local_port, rx_mask,
+					       tx_mask, ingress);
+	if (ret) {
+		rollback_ret = active ?
+			rtl837x_mirror_set_config(gsw->mirror_port,
+						  gsw->mirror_rx_mask,
+						  gsw->mirror_tx_mask,
+						  gsw->mirror_ingress) :
+			rtl837x_mirror_set_config(mirror->to_local_port, 0, 0,
+						  ingress);
+		if (rollback_ret)
+			dev_err(ds->dev,
+				"failed to restore RTL837x mirror after update failure: %d\n",
+				rollback_ret);
+		NL_SET_ERR_MSG_MOD(extack, "Failed to program RTL837x mirror");
+		return ret;
+	}
+
+	if (!active) {
+		ret = rtl837x_to_errno(rtk_mirror_set_en(ENABLED));
+		if (ret) {
+			int disable_ret;
+
+			/* Best effort: do not leave a partially configured mirror
+			 * enabled if the second hardware operation fails.
+			 */
+			rollback_ret = rtl837x_mirror_set_config(
+					mirror->to_local_port, 0, 0, ingress);
+			if (rollback_ret)
+				dev_err(ds->dev,
+					"failed to clear RTL837x mirror after enable failure: %d\n",
+					rollback_ret);
+			disable_ret = rtl837x_to_errno(rtk_mirror_set_en(DISABLED));
+			if (disable_ret)
+				dev_err(ds->dev,
+					"failed to roll back RTL837x mirror: %d\n",
+					disable_ret);
+			NL_SET_ERR_MSG_MOD(extack,
+					   "Failed to enable RTL837x mirror");
+			return ret;
+		}
+	}
+
+	if (ingress)
+		gsw->mirror_rx_refcnt[port]++;
+	else
+		gsw->mirror_tx_refcnt[port]++;
+
+	gsw->mirror_port = mirror->to_local_port;
+	gsw->mirror_rx_mask = rx_mask;
+	gsw->mirror_tx_mask = tx_mask;
+	gsw->mirror_direction_valid = true;
+	gsw->mirror_ingress = ingress;
+
+	return 0;
+}
+
+static void rtl837x_port_mirror_del(struct dsa_switch *ds, int port,
+	struct dsa_mall_mirror_tc_entry *mirror)
+{
+	struct rtk_gsw *gsw = ds->priv;
+	u32 rx_mask, tx_mask;
+	int ret;
+
+	if (!rtl837x_valid_port(gsw, port) ||
+	    !rtl837x_valid_port(gsw, mirror->to_local_port))
+		return;
+
+	if (!rtl837x_mirror_active(gsw) ||
+	    gsw->mirror_port != mirror->to_local_port ||
+	    (gsw->mirror_direction_valid &&
+	     gsw->mirror_ingress != mirror->ingress) ||
+	    (mirror->ingress ? !gsw->mirror_rx_refcnt[port] :
+					 !gsw->mirror_tx_refcnt[port]))
+		return;
+
+	/* Multiple filters for one source share one hardware mask bit.  Removing
+	 * one of them only changes the reference count until the last filter is
+	 * gone; no hardware transaction is needed in that case.
+	 */
+	if (mirror->ingress) {
+		if (gsw->mirror_rx_refcnt[port] > 1) {
+			gsw->mirror_rx_refcnt[port]--;
+			return;
+		}
+	} else if (gsw->mirror_tx_refcnt[port] > 1) {
+		gsw->mirror_tx_refcnt[port]--;
+		return;
+	}
+
+	rx_mask = gsw->mirror_rx_mask;
+	tx_mask = gsw->mirror_tx_mask;
+	if (mirror->ingress)
+		rx_mask &= ~BIT(port);
+	else
+		tx_mask &= ~BIT(port);
+
+	if (!rx_mask && !tx_mask) {
+		rtl837x_mirror_disable_and_clear(gsw, gsw->mirror_port,
+						 gsw->mirror_ingress,
+						 "rule deletion");
+		rtl837x_mirror_clear_shadow(gsw);
+		return;
+	}
+
+	ret = rtl837x_mirror_set_config(gsw->mirror_port, rx_mask, tx_mask,
+					gsw->mirror_ingress);
+	if (ret) {
+		dev_err(ds->dev,
+			"failed to update RTL837x mirror during rule deletion: %d\n",
+			ret);
+		/* DSA has already removed this rule and cannot report cleanup
+		 * failure. Fail closed and forget the old state so a later add can
+		 * reprogram the mirror block.
+		 */
+		rtl837x_mirror_disable_and_clear(gsw, gsw->mirror_port,
+						 gsw->mirror_ingress,
+						 "rule deletion recovery");
+		rtl837x_mirror_clear_shadow(gsw);
+		return;
+	}
+
+	if (mirror->ingress)
+		gsw->mirror_rx_refcnt[port]--;
+	else
+		gsw->mirror_tx_refcnt[port]--;
+	gsw->mirror_rx_mask = rx_mask;
+	gsw->mirror_tx_mask = tx_mask;
 }
 
 static u64 rtl837x_read_stat(int port, u32 counter)
@@ -900,6 +1182,56 @@ static void rtl837x_stats_stop(struct rtk_gsw *gsw)
 	cancel_delayed_work_sync(&gsw->stats_work);
 }
 
+/* Apply a port's ingress policy for the given VLAN-filtering mode.
+ *
+ * Always write the RESTRICTIVE setting first, in both directions, so no
+ * transition ever passes through "ingress filtering off AND every frame type
+ * accepted" -- the exact combination that lets whatever is plugged into a user
+ * port choose its own VLAN. The two SDK calls are separate register writes and
+ * are never atomic with each other, and the off direction is routine, not just
+ * an admin toggle: DSA calls us with vlan_filtering=false from
+ * dsa_port_reset_vlan_filtering() whenever the last VLAN-aware bridge on the
+ * switch goes away.
+ *
+ * KNOWN GAP, deliberately not addressed here: a VLAN-AWARE bridge port stays at
+ * ACCEPT_FRAME_TYPE_ALL, and dsa_tag_8021q_bridge_join() has made it a hardware
+ * member of the shared bridge VID. Ingress filtering therefore does NOT stop it
+ * injecting a frame tagged with that VID -- the port genuinely is a member --
+ * which floods within the bridge VID and also reaches the CPU, where the VBID
+ * path attributes it to some port of that bridge. Closing that needs the user
+ * port's bridge-VID membership dropped while vlan_filtering is on (the tagger
+ * does not use that VID in VLAN-aware mode), which is a separate change.
+ */
+static int rtl837x_set_ingress_policy(struct rtk_gsw *gsw, int port,
+				      bool vlan_filtering)
+{
+	int ret;
+
+	if (vlan_filtering) {
+		/* Start checking membership before admitting tagged frames. */
+		ret = rtk_vlan_portIgrFilterEnable_set(port, ENABLED);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		ret = rtk_vlan_portAcceptFrameType_set(port, ACCEPT_FRAME_TYPE_ALL);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		return 0;
+	}
+
+	/* Stop admitting tagged frames before membership checking goes away. */
+	ret = rtk_vlan_portAcceptFrameType_set(port, ACCEPT_FRAME_TYPE_UNTAG_ONLY);
+	if (ret)
+		return rtl837x_to_errno(ret);
+
+	ret = rtk_vlan_portIgrFilterEnable_set(port, DISABLED);
+	if (ret)
+		return rtl837x_to_errno(ret);
+
+	return 0;
+}
+
 static int rtl837x_write_vlan(struct rtk_gsw *gsw, u16 vid)
 {
 	rtk_vlan_entry_t vlan = { 0 };
@@ -945,27 +1277,256 @@ static int rtl837x_seed_vlan_table(struct rtk_gsw *gsw)
 		if (ret)
 			return rtl837x_to_errno(ret);
 
-		ret = rtk_vlan_portIgrFilterEnable_set(port, DISABLED);
-		if (ret)
-			return rtl837x_to_errno(ret);
+		/* With ingress filtering off, the switch would honour whatever
+		 * VLAN tag a frame arrives with, so anything plugged into a
+		 * user port could pick its own VLAN: the tag_8021q bridge VID
+		 * (reaching the CPU, where DSA decodes it as a bridge port, so
+		 * the frame is firewalled as if it came from that bridge),
+		 * another port's standalone VID, or VLAN 1. Admit only
+		 * untagged and priority-tagged frames on user ports, so
+		 * classification is always the port's own PVID -- which is
+		 * what tag_8021q relies on to identify the source port.
+		 *
+		 * Nothing that works today is lost: an unknown VID has no
+		 * members in the table, so such frames are already dropped by
+		 * egress filtering. ACCEPT_FRAME_TYPE_UNTAG_ONLY still admits
+		 * priority-tagged (VID 0) frames, so 802.1p clients are
+		 * unaffected. The CPU port must keep accepting tagged frames:
+		 * that is how the tagger addresses a port.
+		 */
+		if (rtl837x_user_port(gsw, port)) {
+			ret = rtl837x_set_ingress_policy(gsw, port, false);
+			if (ret)
+				return ret;
+		} else {
+			ret = rtk_vlan_portIgrFilterEnable_set(port, DISABLED);
+			if (ret)
+				return rtl837x_to_errno(ret);
 
-		ret = rtk_vlan_portAcceptFrameType_set(port, ACCEPT_FRAME_TYPE_ALL);
-		if (ret)
-			return rtl837x_to_errno(ret);
+			ret = rtk_vlan_portAcceptFrameType_set(port, ACCEPT_FRAME_TYPE_ALL);
+			if (ret)
+				return rtl837x_to_errno(ret);
+		}
+
 	}
 
 	return 0;
+}
+
+/* Turn the conduit's checksum offloads on or off.
+ *
+ * edma_tx.c sets the descriptor's IP_CSUM/L4_CSUM bits whenever an skb arrives
+ * as CHECKSUM_PARTIAL and never passes skb->csum_start -- it leaves hardware to
+ * locate L3/L4 by parsing the frame. An 8-byte 0x8899 CPU tag sits between the
+ * source MAC and the ethertype and moves those headers, so the offload
+ * checksums the wrong range. Measured on the bench unit: with rtl8_4 every TCP
+ * connection through the CPU failed while ICMP -- which the stack checksums in
+ * software -- worked perfectly, including 1400-byte payloads.
+ *
+ * So checksum offload, and the segmentation offloads that depend on it, have to
+ * go while a header-tag protocol is in use. That is the real, measured price of
+ * precise per-port identity.
+ *
+ * Caller holds rtnl.
+ */
+static void rtl837x_conduit_csum_offload(struct dsa_switch *ds, bool enable)
+{
+	netdev_features_t csum = NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+				  NETIF_F_HW_CSUM | NETIF_F_RXCSUM |
+				  NETIF_F_TSO | NETIF_F_TSO6;
+	struct rtk_gsw *gsw = ds->priv;
+	struct net_device *conduit;
+	struct dsa_port *cpu_dp;
+
+	cpu_dp = dsa_to_port(ds, gsw->cpu_port);
+	if (!cpu_dp)
+		return;
+
+	conduit = cpu_dp->conduit;
+	if (!conduit)
+		return;
+
+	if (enable)
+		conduit->wanted_features |= csum;
+	else
+		conduit->wanted_features &= ~csum;
+
+	netdev_update_features(conduit);
+
+	dev_info(ds->dev, "%s checksum offload on conduit %s for tagger change\n",
+		 enable ? "enabled" : "disabled", netdev_name(conduit));
+}
+
+/* Apply the chip-side configuration a tagger needs. Caller holds rtnl. */
+static int rtl837x_tag_protocol_apply(struct dsa_switch *ds,
+				       enum dsa_tag_protocol proto)
+{
+	struct rtk_gsw *gsw = ds->priv;
+	int ret;
+
+	switch (proto) {
+	case DSA_TAG_PROTO_VSC73XX_8021Q:
+		/* Port identity rides a standard 802.1Q tag, so the
+		 * proprietary 0x8899 CPU tag must stay off. This is the
+		 * fallback tagger: the PPE parser handles a plain 802.1Q tag
+		 * natively, whereas RTL8_4 relies on the conduit driver's
+		 * parser alias. The cost is that identity is lost whenever a
+		 * port is bridged -- the bridge takes the VLAN field the port
+		 * number is encoded in.
+		 */
+		ret = rtk_cpuTag_enable_set(EXTERNAL_CPU, DISABLED);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		/* tag_8021q reads the port off the VLAN tag the switch itself
+		 * puts on CPU-port egress, so that tagging must be on.
+		 */
+		ret = rtk_vlan_tagMode_set(gsw->cpu_port,
+					   VLAN_EGRESS_TAG_MODE_ORIGINAL);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+		if (ret)
+			return ret;
+
+		/* A standard 802.1Q tag is something the PPE parser handles,
+		 * so hardware checksumming is safe again.
+		 */
+		rtl837x_conduit_csum_offload(ds, true);
+		break;
+	case DSA_TAG_PROTO_RTL8_4:
+		/* The chip's own CPU tag. The source port is an explicit field
+		 * rather than an overloaded VLAN ID, so identity stays precise
+		 * under a bridge in either VLAN mode.
+		 *
+		 * cpuTag_enable_set(EXTERNAL_CPU, ENABLED) also adds ONLY the
+		 * external CPU port to CPU_TAG_AWARE_CTRL's port mask, so an
+		 * 0x8899 frame forged from a user port is parsed as data, not
+		 * as a CPU tag.
+		 */
+		ret = rtk_cpuTag_insertMode_set(EXTERNAL_CPU, CPU_INSERT_TO_ALL);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		ret = rtk_cpuTag_enable_set(EXTERNAL_CPU, ENABLED);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		/* The head tag carries the port, so the VLAN-1 tag the CPU
+		 * port would otherwise add on egress (DSA keeps the CPU port a
+		 * tagged member of every bridge VLAN) is only a third tag in
+		 * front of L3 -- one more than the PPE parser can walk over
+		 * even with the tag aliased as QinQ. Egress on the CPU port in
+		 * the ingress format instead: untagged stays untagged, and a
+		 * VLAN-aware bridge's own tags pass through unchanged.
+		 */
+		ret = rtk_vlan_tagMode_set(gsw->cpu_port,
+					   VLAN_EGRESS_TAG_MODE_KEEP_FORMAT);
+		if (ret)
+			return rtl837x_to_errno(ret);
+
+		/* Must come after the tag is actually being inserted, so the
+		 * conduit never advertises an offload that is already wrong.
+		 */
+		rtl837x_conduit_csum_offload(ds, false);
+		break;
+	default:
+		return -EPROTONOSUPPORT;
+	}
+
+	gsw->tag_proto = proto;
+
+	return 0;
+}
+
+/* Undo whatever rtl837x_tag_protocol_apply() set up. Caller holds rtnl. */
+static void rtl837x_tag_protocol_unapply(struct dsa_switch *ds,
+					  enum dsa_tag_protocol proto)
+{
+	struct rtk_gsw *gsw = ds->priv;
+	int ret;
+
+	if (proto == DSA_TAG_PROTO_VSC73XX_8021Q) {
+		int port;
+
+		dsa_tag_8021q_unregister(ds);
+
+		/* Unregistering drops tag_8021q's VLANs, but the ports are
+		 * still classifying by the PVIDs it installed. Forget that
+		 * bookkeeping and put the switch back on its base VLAN layout
+		 * (VLAN 1, every port a member, PVID 1), which is what a tagger
+		 * carrying identity in its own header needs. Skipping this
+		 * leaves the switch applying tag_8021q VLANs to frames that no
+		 * longer carry tag_8021q -- measured as a completely dead LAN.
+		 */
+		for (port = 0; port < RTK_MAX_NUM_OF_PORT; port++)
+			gsw->tag8021q_pvid_valid[port] = false;
+
+		ret = rtl837x_seed_vlan_table(gsw);
+		if (ret)
+			dev_err(ds->dev,
+				"failed to restore base VLAN table: %d\n", ret);
+		return;
+	}
+
+	ret = rtk_cpuTag_enable_set(EXTERNAL_CPU, DISABLED);
+	if (ret)
+		dev_err(ds->dev, "failed to disable CPU tag: %d\n", ret);
+
+	ret = rtk_vlan_tagMode_set(gsw->cpu_port, VLAN_EGRESS_TAG_MODE_ORIGINAL);
+	if (ret)
+		dev_err(ds->dev, "failed to restore CPU port tag mode: %d\n", ret);
 }
 
 static enum dsa_tag_protocol
 rtl837x_get_tag_protocol(struct dsa_switch *ds, int port,
 			 enum dsa_tag_protocol mprot)
 {
-	/* VSC73XX_8021Q is a switch-agnostic tag_8021q tagger, reused here so
-	 * CPU traffic uses a standard 802.1Q header the IPQ5332 EDMA checksum
-	 * parser can see past (the proprietary 0x8899 tag defeats it).
+	struct rtk_gsw *gsw = ds->priv;
+
+	/* Called before .setup, so seed the default here rather than depend on
+	 * an init ordering. RTL8_4 is the default: the chip's own head tag gives
+	 * precise per-port identity under a bridge in either VLAN mode, and the
+	 * PPE parser is taught to walk over it (edma_port.c, the S+C alias), so
+	 * hardware flow offload is the same as with the 802.1Q-based tagger.
+	 * VSC73XX_8021Q stays selectable at runtime through
+	 * .change_tag_protocol (/sys/class/net/<conduit>/dsa/tagging; DSA
+	 * insists on the conduit and every user port being down, which is also
+	 * what lets the conduit's own open/close re-evaluate the parser alias)
+	 * as the fallback and for A/B measurements.
 	 */
-	return DSA_TAG_PROTO_VSC73XX_8021Q;
+	if (gsw->tag_proto == DSA_TAG_PROTO_NONE)
+		gsw->tag_proto = DSA_TAG_PROTO_RTL8_4;
+
+	return gsw->tag_proto;
+}
+
+static int rtl837x_change_tag_protocol(struct dsa_switch *ds,
+					enum dsa_tag_protocol proto)
+{
+	struct rtk_gsw *gsw = ds->priv;
+	enum dsa_tag_protocol old = gsw->tag_proto;
+	int ret;
+
+	if (proto == old)
+		return 0;
+
+	gsw->tag_proto_changing = true;
+	rtl837x_tag_protocol_unapply(ds, old);
+	gsw->tag_proto_changing = false;
+
+	ret = rtl837x_tag_protocol_apply(ds, proto);
+	if (ret) {
+		/* Leave the switch on a working tagger rather than none. */
+		if (rtl837x_tag_protocol_apply(ds, old))
+			dev_err(ds->dev,
+				"failed to restore tagger %d after switch to %d failed\n",
+				old, proto);
+		return ret;
+	}
+
+	return 0;
 }
 
 static int rtl837x_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
@@ -1016,12 +1577,24 @@ static int rtl837x_tag_8021q_vlan_add(struct dsa_switch *ds, int port, u16 vid,
 
 static int rtl837x_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid)
 {
+	struct dsa_port *dp = dsa_to_port(ds, port);
 	struct rtk_gsw *gsw = ds->priv;
 	typeof(gsw->vlan_table[0]) old_vlan;
 	int ret;
 
 	if (!rtl837x_valid_port(gsw, port) || !vid || vid > RTK_VID_MAX)
 		return -EINVAL;
+
+	/* Joining a bridge drops the port's standalone VLAN in favour of
+	 * the bridge's. Keep it in hardware anyway: the tagger still
+	 * addresses this port by its standalone VID for link-local frames
+	 * (STP, LLDP, PTP), which have to reach one specific link. Nothing
+	 * else uses the VID -- the port's PVID is the bridge VLAN, so
+	 * ingress and isolation are unaffected.
+	 */
+	if (!gsw->tag_proto_changing && dsa_port_bridge_dev_get(dp) &&
+	    vid == dsa_tag_8021q_standalone_vid(dp))
+		return 0;
 
 	if (!gsw->vlan_table[vid].valid)
 		return 0;
@@ -1122,12 +1695,16 @@ static int rtl837x_setup(struct dsa_switch *ds)
 	if (ret)
 		return ret;
 
+	/* Mirror enable and source masks may survive bootloader or module state. */
+	rtl837x_mirror_disable_and_clear(gsw, gsw->cpu_port, true, "setup");
+
 	memset(gsw->bridge_dev, 0, sizeof(gsw->bridge_dev));
 	gsw->isolated_port_mask = 0;
 	memset(gsw->tag8021q_pvid, 0, sizeof(gsw->tag8021q_pvid));
 	memset(gsw->tag8021q_pvid_valid, 0, sizeof(gsw->tag8021q_pvid_valid));
 	memset(gsw->bridge_pvid, 0, sizeof(gsw->bridge_pvid));
 	memset(gsw->bridge_pvid_valid, 0, sizeof(gsw->bridge_pvid_valid));
+	rtl837x_mirror_clear_shadow(gsw);
 
 	for (port = 0; port < RTK_MAX_NUM_OF_PORT; port++) {
 		if (!rtl837x_valid_port(gsw, port))
@@ -1154,7 +1731,7 @@ static int rtl837x_setup(struct dsa_switch *ds)
 		return ret;
 
 	rtnl_lock();
-	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+	ret = rtl837x_tag_protocol_apply(ds, gsw->tag_proto);
 	rtnl_unlock();
 	if (ret) {
 		rtl837x_mdio_teardown(ds);
@@ -1174,10 +1751,15 @@ static void rtl837x_teardown(struct dsa_switch *ds)
 	rtl837x_stats_stop(gsw);
 
 	rtnl_lock();
-	dsa_tag_8021q_unregister(ds);
+	rtl837x_tag_protocol_unapply(ds, gsw->tag_proto);
 	rtnl_unlock();
 
+	rtl837x_mirror_disable_and_clear(gsw,
+		gsw->mirror_port >= 0 ? gsw->mirror_port : gsw->cpu_port,
+		gsw->mirror_ingress, "teardown");
+
 	rtl837x_mdio_teardown(ds);
+	rtl837x_mirror_clear_shadow(gsw);
 	ret = rtk_cpuTag_enable_set(EXTERNAL_CPU, DISABLED);
 	if (ret)
 		dev_err(ds->dev, "failed to disable CPU tag during teardown: %d\n", ret);
@@ -1345,7 +1927,18 @@ static int rtl837x_mdio_setup(struct dsa_switch *ds)
 {
 	struct rtk_gsw *gsw = ds->priv;
 	struct mii_bus *bus;
-	int ret;
+	u32 dt_user_ports = 0;
+	int port, ret;
+
+	/* Scan only the user ports the device tree declares. A port the chip
+	 * has but the board leaves unwired (port 8 on the GL-BE9300) has no
+	 * PHY behind it, and every C45 read of the bus scan there times out
+	 * after ~250 ms: some 60 of them held DSA setup up for ~15 s.
+	 */
+	for (port = 0; port < ds->num_ports; port++)
+		if (dsa_is_user_port(ds, port))
+			dt_user_ports |= BIT(port);
+	ds->phys_mii_mask &= dt_user_ports;
 
 	ret = rtl837x_phy_driver_get();
 	if (ret)
@@ -1653,6 +2246,10 @@ static void rtl837x_port_stp_state_set(struct dsa_switch *ds, int port,
 	struct rtk_gsw *gsw = ds->priv;
 	int ret;
 
+	/* DSA also disables ports the chip does not have */
+	if (!rtl837x_valid_port(gsw, port))
+		return;
+
 	ret = rtl837x_set_stp_state(gsw, port, state);
 	if (ret)
 		dev_err(gsw->dev, "failed to set STP state %u on port %d: %d\n",
@@ -1718,6 +2315,96 @@ static int rtl837x_port_vlan_fast_age(struct dsa_switch *ds, int port, u16 vid)
 	return rtl837x_to_errno(ret);
 }
 
+/* The shared tag_8021q bridge VID is only meaningful while the bridge is
+ * VLAN-UNAWARE: there the tagger classifies by it and the switch picks the
+ * egress port from its own FDB. Once the bridge becomes VLAN-aware the tagger
+ * stops using it entirely (tag_vsc73xx_8021q returns the skb untouched when
+ * br_vlan_enabled()), but dsa_tag_8021q_bridge_join() has already made the
+ * user port a hardware member of it -- and a member is exactly what ingress
+ * filtering lets through. A client on such a port could therefore inject a
+ * frame carrying that internal VID and have it flooded inside the bridge VID
+ * and delivered to the CPU, where the VBID path attributes it to some port of
+ * that bridge. Drop the membership while filtering is on, restore it when it
+ * goes off. The CPU port keeps its membership either way -- the tagger needs
+ * it for the VLAN-unaware direction.
+ */
+static int rtl837x_bridge_vid_member(struct rtk_gsw *gsw, int port, bool member)
+{
+	struct dsa_port *dp = dsa_to_port(&gsw->ds, port);
+	typeof(gsw->vlan_table[0]) old_vlan;
+	unsigned int bridge_num;
+	u16 vid;
+	int ret;
+
+	bridge_num = dsa_port_bridge_num_get(dp);
+	if (!bridge_num)
+		return 0;
+
+	vid = dsa_tag_8021q_bridge_vid(bridge_num);
+	if (!vid || vid > RTK_VID_MAX)
+		return 0;
+
+	old_vlan = gsw->vlan_table[vid];
+
+	if (member) {
+		gsw->vlan_table[vid].valid = 1;
+		gsw->vlan_table[vid].vid = vid;
+		gsw->vlan_table[vid].mbr |= BIT(port);
+		gsw->vlan_table[vid].untag |= BIT(port);
+	} else {
+		gsw->vlan_table[vid].mbr &= ~BIT(port);
+		gsw->vlan_table[vid].untag &= ~BIT(port);
+	}
+
+	ret = rtl837x_write_vlan(gsw, vid);
+	if (ret)
+		gsw->vlan_table[vid] = old_vlan;
+
+	return ret;
+}
+
+/* Put a port into the hardware state for one VLAN-filtering mode.
+ *
+ * The step order is the whole point and differs by direction: each direction
+ * gives up a privilege before taking the matching protection away, so no
+ * intermediate state is more permissive than both the start and the end state.
+ * Rolling back is just applying the other mode, so the ordering is expressed
+ * once rather than being re-derived in every error path.
+ */
+static int rtl837x_apply_vlan_mode(struct rtk_gsw *gsw, int port,
+				   bool vlan_filtering)
+{
+	int ret;
+
+	if (vlan_filtering) {
+		/* Stop classifying into the bridge VID, leave it, and only
+		 * then start admitting tagged frames.
+		 */
+		ret = rtl837x_commit_pvid_for_mode(gsw, port, true);
+		if (ret)
+			return ret;
+
+		ret = rtl837x_bridge_vid_member(gsw, port, false);
+		if (ret)
+			return ret;
+
+		return rtl837x_set_ingress_policy(gsw, port, true);
+	}
+
+	/* Stop admitting tagged frames first, then rejoin the bridge VID and
+	 * classify into it again.
+	 */
+	ret = rtl837x_set_ingress_policy(gsw, port, false);
+	if (ret)
+		return ret;
+
+	ret = rtl837x_bridge_vid_member(gsw, port, true);
+	if (ret)
+		return ret;
+
+	return rtl837x_commit_pvid_for_mode(gsw, port, false);
+}
+
 static int rtl837x_port_vlan_filtering(struct dsa_switch *ds, int port,
 				       bool vlan_filtering,
 				       struct netlink_ext_ack *extack)
@@ -1733,19 +2420,13 @@ static int rtl837x_port_vlan_filtering(struct dsa_switch *ds, int port,
 	dp = dsa_to_port(ds, port);
 	old_vlan_filtering = dsa_port_is_vlan_filtering(dp);
 
-	ret = rtk_vlan_portIgrFilterEnable_set(port,
-					       vlan_filtering ? ENABLED : DISABLED);
-	if (ret)
-		return rtl837x_to_errno(ret);
-
-	ret = rtl837x_commit_pvid_for_mode(gsw, port, vlan_filtering);
+	ret = rtl837x_apply_vlan_mode(gsw, port, vlan_filtering);
 	if (ret) {
-		rollback_ret = rtk_vlan_portIgrFilterEnable_set(
-				port, old_vlan_filtering ? ENABLED : DISABLED);
+		rollback_ret = rtl837x_apply_vlan_mode(gsw, port, old_vlan_filtering);
 		if (rollback_ret)
 			dev_err(gsw->dev,
-				"failed to restore VLAN ingress filtering on port %d: %d\n",
-				port, rtl837x_to_errno(rollback_ret));
+				"failed to restore VLAN mode on port %d: %d\n",
+				port, rollback_ret);
 	}
 
 	return ret;
@@ -1975,6 +2656,7 @@ static int rtl837x_port_fdb_dump(struct dsa_switch *ds, int port,
 
 static const struct dsa_switch_ops rtl837x_dsa_ops = {
 	.get_tag_protocol = rtl837x_get_tag_protocol,
+	.change_tag_protocol = rtl837x_change_tag_protocol,
 	.devlink_info_get = rtl837x_devlink_info_get,
 	.setup = rtl837x_setup,
 	.teardown = rtl837x_teardown,
@@ -2004,6 +2686,8 @@ static const struct dsa_switch_ops rtl837x_dsa_ops = {
 	.port_fdb_add = rtl837x_port_fdb_add,
 	.port_fdb_del = rtl837x_port_fdb_del,
 	.port_fdb_dump = rtl837x_port_fdb_dump,
+	.port_mirror_add = rtl837x_port_mirror_add,
+	.port_mirror_del = rtl837x_port_mirror_del,
 	.tag_8021q_vlan_add = rtl837x_tag_8021q_vlan_add,
 	.tag_8021q_vlan_del = rtl837x_tag_8021q_vlan_del,
 };
